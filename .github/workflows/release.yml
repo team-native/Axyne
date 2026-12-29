@@ -1,0 +1,284 @@
+name: Signed Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build and sign (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+      tag: ${{ steps.version.outputs.tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+          - os: macos-latest
+            platform: macos
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Confirm tag points to main history
+        shell: bash
+        run: |
+          git fetch origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo 'Release tags must point to a commit that is on main.' >&2
+            exit 1
+          fi
+
+      - name: Read and validate release version
+        id: version
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag must be vMAJOR.MINOR.PATCH: $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cmake -S . -B build -A x64 -DAXYNE_AUTHOR=Native -DAXYNE_VERSION=${{ steps.version.outputs.value }}
+
+      - name: Configure macOS
+        if: runner.os == 'macOS'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAXYNE_AUTHOR=Native -DAXYNE_VERSION=${{ steps.version.outputs.value }}
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Run tests
+        if: runner.os == 'Windows'
+        run: ctest --test-dir build --build-config Release --output-on-failure
+
+      - name: Run tests
+        if: runner.os == 'macOS'
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Install NSIS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $downloadDirectory = Join-Path $env:RUNNER_TEMP 'nsis-download'
+          $packagePath = Join-Path $downloadDirectory 'nsis.portable.3.13.0.nupkg'
+          $packageZipPath = Join-Path $downloadDirectory 'nsis.portable.3.13.0.zip'
+          $packageDirectory = Join-Path $downloadDirectory 'package'
+          $nsisDirectory = Join-Path $downloadDirectory 'nsis'
+          New-Item -ItemType Directory -Force -Path $downloadDirectory | Out-Null
+
+          $downloaded = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri 'https://packages.chocolatey.org/nsis.portable.3.13.0.nupkg' -OutFile $packagePath -TimeoutSec 120
+              $downloaded = $true
+              break
+            }
+            catch {
+              if ($attempt -eq 3) { throw }
+              Start-Sleep -Seconds 15
+            }
+          }
+          if (-not $downloaded) { throw 'NSIS package download failed after 3 attempts.' }
+          Copy-Item -LiteralPath $packagePath -Destination $packageZipPath
+          Expand-Archive -LiteralPath $packageZipPath -DestinationPath $packageDirectory
+          $nsisArchive = Join-Path $packageDirectory 'tools\nsis-3.13.zip'
+          $expectedHash = 'ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8'
+          $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $nsisArchive).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) { throw "NSIS archive SHA-256 mismatch: $actualHash" }
+
+          Expand-Archive -LiteralPath $nsisArchive -DestinationPath $nsisDirectory
+          $nsisBinDirectory = Join-Path $nsisDirectory 'nsis-3.13'
+          $makensisPath = Join-Path $nsisBinDirectory 'makensis.exe'
+          if (-not (Test-Path -LiteralPath $makensisPath -PathType Leaf)) { throw 'Verified NSIS archive did not contain makensis.exe.' }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $nsisBinDirectory
+          & $makensisPath /VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS compiler could not be executed.' }
+
+      - name: Import Windows signing certificate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PFX_BASE64) -or
+              [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)) {
+            throw 'Windows signing secrets are required for tagged releases.'
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'axyne-signing.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_PFX_BASE64))
+          $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+          $certificate = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          Remove-Item -LiteralPath $pfxPath -Force
+          if ($null -eq $certificate -or $certificate.Count -eq 0) { throw 'Could not import the Windows signing certificate.' }
+          $thumbprint = $certificate[0].Thumbprint
+          "thumbprint=$thumbprint" >> $env:GITHUB_OUTPUT
+        id: windows-cert
+
+      - name: Stage and sign Windows binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CERT_THUMBPRINT: ${{ steps.windows-cert.outputs.thumbprint }}
+        run: |
+          $stagingDirectory = Join-Path $env:RUNNER_TEMP 'Axyne-windows-install'
+          $packageDirectory = Join-Path $env:RUNNER_TEMP 'Axyne-windows-packages'
+          New-Item -ItemType Directory -Force -Path $stagingDirectory, $packageDirectory | Out-Null
+          cmake --install build --config Release --prefix $stagingDirectory
+          if ($LASTEXITCODE -ne 0) { throw 'Windows install staging failed.' }
+          cmake "-DAXYNE_INSTALL_ROOT=$stagingDirectory" '-DAXYNE_PLATFORM=Windows' '-DAXYNE_CONFIGURATION=Release' -P packaging/validation/validate-install.cmake
+          if ($LASTEXITCODE -ne 0) { throw 'Windows install validation failed.' }
+
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $signtool = Get-ChildItem -LiteralPath $kits -Filter signtool.exe -Recurse -ErrorAction Stop |
+            Where-Object { $_.FullName -match '\\x64\\signtool.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if ($null -eq $signtool) { throw 'Windows SDK signtool.exe was not found.' }
+          Get-ChildItem -LiteralPath $stagingDirectory -Recurse -File |
+            Where-Object { $_.Extension -in '.exe', '.dll' } |
+            ForEach-Object {
+              & $signtool.FullName sign /sha1 $env:CERT_THUMBPRINT /s My /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Signing failed: $($_.FullName)" }
+              & $signtool.FullName verify /pa /all $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Signature verification failed: $($_.FullName)" }
+            }
+          cpack --config build/CPackConfig.cmake -C Release -B $packageDirectory
+          if ($LASTEXITCODE -ne 0) { throw 'Windows installer packaging failed.' }
+          $installer = Get-ChildItem -LiteralPath $packageDirectory -Filter '*.exe' -File | Select-Object -First 1
+          if ($null -eq $installer) { throw 'CPack did not produce a Windows installer.' }
+          & $signtool.FullName sign /sha1 $env:CERT_THUMBPRINT /s My /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $installer.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Signing the Windows installer failed.' }
+          & $signtool.FullName verify /pa /all $installer.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Windows installer signature verification failed.' }
+
+      - name: Import Apple signing certificate and validate secrets
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_APPLICATION_SIGNING_IDENTITY: ${{ secrets.APPLE_APPLICATION_SIGNING_IDENTITY }}
+          APPLE_INSTALLER_SIGNING_IDENTITY: ${{ secrets.APPLE_INSTALLER_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          required=(APPLE_CERTIFICATE_P12_BASE64 APPLE_CERTIFICATE_PASSWORD APPLE_APPLICATION_SIGNING_IDENTITY APPLE_INSTALLER_SIGNING_IDENTITY APPLE_TEAM_ID APPLE_ID APPLE_APP_SPECIFIC_PASSWORD)
+          for name in "${required[@]}"; do
+            if [[ -z "${!name}" ]]; then echo "Required macOS release secret is missing: $name" >&2; exit 1; fi
+          done
+          keychain="$RUNNER_TEMP/axyne-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          certificate="$RUNNER_TEMP/axyne-signing.p12"
+          echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$certificate"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          rm -f "$certificate"
+          security list-keychains -d user -s "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
+          security find-identity -v -p codesigning "$keychain"
+
+      - name: Stage, sign, notarize, and package macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_APPLICATION_SIGNING_IDENTITY: ${{ secrets.APPLE_APPLICATION_SIGNING_IDENTITY }}
+          APPLE_INSTALLER_SIGNING_IDENTITY: ${{ secrets.APPLE_INSTALLER_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          staging_directory="$RUNNER_TEMP/Axyne-macos-install"
+          package_directory="$RUNNER_TEMP/Axyne-macos-packages"
+          mkdir -p "$staging_directory" "$package_directory"
+          cmake --install build --config Release --prefix "$staging_directory"
+          cmake -DAXYNE_INSTALL_ROOT="$staging_directory" -DAXYNE_PLATFORM=macOS -DAXYNE_CONFIGURATION=Release -DAXYNE_APP_BUNDLE=Axyne.app -DAXYNE_APP_EXECUTABLE=Axyne -P packaging/validation/validate-install.cmake
+
+          app="$staging_directory/Axyne.app"
+          codesign --force --deep --options runtime --timestamp --sign "$APPLE_APPLICATION_SIGNING_IDENTITY" "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          app_archive="$RUNNER_TEMP/Axyne-notarization.zip"
+          ditto -c -k --keepParent "$app" "$app_archive"
+          xcrun notarytool submit "$app_archive" --wait --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD"
+          rm -f "$app_archive"
+          xcrun stapler staple "$app"
+
+          cpack --config build/CPackConfig.cmake -G productbuild -C Release -B "$package_directory"
+          cpack --config build/CPackConfig.cmake -G DragNDrop -C Release -B "$package_directory/dragndrop"
+          shopt -s nullglob
+          packages=("$package_directory"/*.pkg)
+          images=("$package_directory/dragndrop"/*.dmg)
+          if [[ ${#packages[@]} -ne 1 || ${#images[@]} -ne 1 ]]; then echo 'Expected exactly one .pkg and one .dmg.' >&2; exit 1; fi
+          signed_pkg="$package_directory/$(basename "${packages[0]%.pkg}")-signed.pkg"
+          productsign --sign "$APPLE_INSTALLER_SIGNING_IDENTITY" "${packages[0]}" "$signed_pkg"
+          mv "$signed_pkg" "${packages[0]}"
+          pkgutil --check-signature "${packages[0]}"
+          xcrun notarytool submit "${packages[0]}" --wait --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD"
+          xcrun stapler staple "${packages[0]}"
+
+          codesign --force --timestamp --sign "$APPLE_APPLICATION_SIGNING_IDENTITY" "${images[0]}"
+          codesign --verify --strict --verbose=2 "${images[0]}"
+          xcrun notarytool submit "${images[0]}" --wait --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD"
+          xcrun stapler staple "${images[0]}"
+          python3 packaging/validation/validate-productbuild.py "${packages[0]}" "$staging_directory"
+
+      - name: Upload signed Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Axyne-windows-${{ github.ref_name }}
+          path: ${{ runner.temp }}\Axyne-windows-packages\*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload signed macOS packages
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Axyne-macos-${{ github.ref_name }}
+          path: |
+            ${{ runner.temp }}/Axyne-macos-packages/*.pkg
+            ${{ runner.temp }}/Axyne-macos-packages/dragndrop/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release notes
+        uses: actions/checkout@v4
+      - name: Download signed packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Axyne-*-*
+          path: release-assets
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.package.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.package.outputs.version }}
+        run: gh release create "$RELEASE_TAG" release-assets/* --title "Axyne $RELEASE_VERSION" --notes-file docs/RELEASE_NOTES.md
