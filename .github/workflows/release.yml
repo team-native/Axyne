@@ -12,6 +12,10 @@ jobs:
   package:
     name: Build and sign (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
     outputs:
       version: ${{ steps.version.outputs.value }}
       tag: ${{ steps.version.outputs.tag }}
@@ -110,32 +114,47 @@ jobs:
           & $makensisPath /VERSION
           if ($LASTEXITCODE -ne 0) { throw 'NSIS compiler could not be executed.' }
 
-      - name: Import Windows signing certificate
+      - name: Validate GlobalSign HSM configuration
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          GLOBALSIGN_KEY_VAULT_URL: ${{ vars.GLOBALSIGN_KEY_VAULT_URL }}
+          GLOBALSIGN_CERTIFICATE_NAME: ${{ vars.GLOBALSIGN_CERTIFICATE_NAME }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PFX_BASE64) -or
-              [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)) {
-            throw 'Windows signing secrets are required for tagged releases.'
+          $required = @(
+            'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
+            'GLOBALSIGN_KEY_VAULT_URL', 'GLOBALSIGN_CERTIFICATE_NAME'
+          )
+          foreach ($name in $required) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Required release variable is missing: $name"
+            }
           }
-          $pfxPath = Join-Path $env:RUNNER_TEMP 'axyne-signing.pfx'
-          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_PFX_BASE64))
-          $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
-          $certificate = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $password
-          Remove-Item -LiteralPath $pfxPath -Force
-          if ($null -eq $certificate -or $certificate.Count -eq 0) { throw 'Could not import the Windows signing certificate.' }
-          $thumbprint = $certificate[0].Thumbprint
-          "thumbprint=$thumbprint" >> $env:GITHUB_OUTPUT
-        id: windows-cert
+          $toolVersion = '7.0.1'
+          dotnet tool install --global --version $toolVersion AzureSignTool
+          if ($LASTEXITCODE -ne 0) { throw 'AzureSignTool installation failed.' }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $env:USERPROFILE '.dotnet\tools')
+          & (Join-Path $env:USERPROFILE '.dotnet\tools\AzureSignTool.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'AzureSignTool could not be executed.' }
+
+      - name: Sign into Azure with GitHub OIDC
+        if: runner.os == 'Windows'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          enable-AzPSSession: false
 
       - name: Stage and sign Windows binaries
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          CERT_THUMBPRINT: ${{ steps.windows-cert.outputs.thumbprint }}
+          GLOBALSIGN_KEY_VAULT_URL: ${{ vars.GLOBALSIGN_KEY_VAULT_URL }}
+          GLOBALSIGN_CERTIFICATE_NAME: ${{ vars.GLOBALSIGN_CERTIFICATE_NAME }}
         run: |
           $stagingDirectory = Join-Path $env:RUNNER_TEMP 'Axyne-windows-install'
           $packageDirectory = Join-Path $env:RUNNER_TEMP 'Axyne-windows-packages'
@@ -145,24 +164,42 @@ jobs:
           cmake "-DAXYNE_INSTALL_ROOT=$stagingDirectory" '-DAXYNE_PLATFORM=Windows' '-DAXYNE_CONFIGURATION=Release' -P packaging/validation/validate-install.cmake
           if ($LASTEXITCODE -ne 0) { throw 'Windows install validation failed.' }
 
+          $signingFiles = @(Get-ChildItem -LiteralPath $stagingDirectory -Recurse -File |
+            Where-Object { $_.Extension -in '.exe', '.dll' })
+          if ($signingFiles.Count -eq 0) { throw 'No Windows executable or DLL files were staged for signing.' }
+          foreach ($file in $signingFiles) {
+            & AzureSignTool.exe sign `
+              --azure-key-vault-url $env:GLOBALSIGN_KEY_VAULT_URL `
+              --azure-key-vault-certificate $env:GLOBALSIGN_CERTIFICATE_NAME `
+              --azure-key-vault-managed-identity `
+              --file-digest SHA256 `
+              --timestamp-rfc3161 'http://timestamp.globalsign.com/tsa/advanced' `
+              --timestamp-digest SHA256 `
+              $file.FullName
+            if ($LASTEXITCODE -ne 0) { throw "GlobalSign HSM signing failed: $($file.FullName)" }
+          }
+
           $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
           $signtool = Get-ChildItem -LiteralPath $kits -Filter signtool.exe -Recurse -ErrorAction Stop |
             Where-Object { $_.FullName -match '\\x64\\signtool.exe$' } |
             Sort-Object FullName -Descending | Select-Object -First 1
           if ($null -eq $signtool) { throw 'Windows SDK signtool.exe was not found.' }
-          Get-ChildItem -LiteralPath $stagingDirectory -Recurse -File |
-            Where-Object { $_.Extension -in '.exe', '.dll' } |
-            ForEach-Object {
-              & $signtool.FullName sign /sha1 $env:CERT_THUMBPRINT /s My /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $_.FullName
-              if ($LASTEXITCODE -ne 0) { throw "Signing failed: $($_.FullName)" }
-              & $signtool.FullName verify /pa /all $_.FullName
-              if ($LASTEXITCODE -ne 0) { throw "Signature verification failed: $($_.FullName)" }
-            }
+          foreach ($file in $signingFiles) {
+            & $signtool.FullName verify /pa /all $file.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Signature verification failed: $($file.FullName)" }
+          }
           cpack --config build/CPackConfig.cmake -C Release -B $packageDirectory
           if ($LASTEXITCODE -ne 0) { throw 'Windows installer packaging failed.' }
           $installer = Get-ChildItem -LiteralPath $packageDirectory -Filter '*.exe' -File | Select-Object -First 1
           if ($null -eq $installer) { throw 'CPack did not produce a Windows installer.' }
-          & $signtool.FullName sign /sha1 $env:CERT_THUMBPRINT /s My /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $installer.FullName
+          & AzureSignTool.exe sign `
+            --azure-key-vault-url $env:GLOBALSIGN_KEY_VAULT_URL `
+            --azure-key-vault-certificate $env:GLOBALSIGN_CERTIFICATE_NAME `
+            --azure-key-vault-managed-identity `
+            --file-digest SHA256 `
+            --timestamp-rfc3161 'http://timestamp.globalsign.com/tsa/advanced' `
+            --timestamp-digest SHA256 `
+            $installer.FullName
           if ($LASTEXITCODE -ne 0) { throw 'Signing the Windows installer failed.' }
           & $signtool.FullName verify /pa /all $installer.FullName
           if ($LASTEXITCODE -ne 0) { throw 'Windows installer signature verification failed.' }
